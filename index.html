@@ -1427,7 +1427,10 @@ async function runUpdateSelected() {
     document.getElementById('overlayMsg').textContent = `更新中... (${i+1}/${selected.length}) ${cls}`;
     try {
       const r = await gasPost({ action: 'processSelectedClasses', classes: [cls], month, year });
-      if (r && r.ok !== false) { ok++; addLog('ok', `✅ ${cls}`); }
+      if (r && r.ok !== false && (r.year != year || r.month != month)) {
+        throw new Error(`後端寫入 ${r.year}/${r.month}，與畫面選的 ${year}/${month} 不符`);
+      }
+      if (r && r.ok !== false) { ok++; addLog('ok', `✅ ${cls}　${r.rows} 筆`); }
       else { fail++; addLog('err', `❌ ${cls}: ${r?.error || '未知錯誤'}`); }
     } catch(e) {
       fail++; addLog('err', `❌ ${cls}: ${e.message}`);
@@ -1448,6 +1451,9 @@ async function runCalendarUpdate() {
   showOverlay('更新月曆...');
   try {
     const r = await gasPost({ action: 'runCalendarUpdate', month, year });
+    if (r && r.ok !== false && (r.year != year || r.month != month)) {
+      throw new Error(`後端更新的是 ${r.year}/${r.month}，與畫面選的 ${year}/${month} 不符`);
+    }
     if (r?.ok) showStatus('calStatus','success','✅ 月曆已更新');
     else showStatus('calStatus','error','⚠️ ' + (r?.error || '更新失敗'));
     await loadScheduleData();
