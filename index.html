@@ -962,6 +962,12 @@ async function doLogin(silent = false) {
 
 function doLogout() {
   if (!confirm('確定要登出嗎？')) return;
+  resetToLogin();
+}
+
+// 清掉登入狀態、回到登入畫面（手動登出、後端說密碼不對時共用）
+function resetToLogin(message = '') {
+  hideOverlay();
   sessionStorage.removeItem('nc_schedule_session');
   currentUser = null;
   isConnected = false;
@@ -973,7 +979,7 @@ function doLogout() {
   document.getElementById('mainNav').style.display = 'none';
   document.getElementById('mainContent').style.display = 'none';
   document.getElementById('loginAuthCode').value = '';
-  document.getElementById('loginError').textContent = '';
+  document.getElementById('loginError').textContent = message;
   document.getElementById('connDot').className = 'conn-dot';
 }
 
@@ -1037,13 +1043,30 @@ async function connectGAS(silent = false) {
 // ═══════════════════════════════════════════════════
 //  GAS API HELPERS
 // ═══════════════════════════════════════════════════
+// 後端每次都會檢查密碼。只有連的是預設的月排課後端才帶密碼，換成別的網址就不送
+function withPassword(params) {
+  if (GAS_URL !== DEFAULT_GAS_URL || !currentUser || 'password' in params) return params;
+  return { ...params, password: currentUser.password };
+}
+
+// 後端回 needLogin＝密碼不對：回登入畫面，並丟錯讓呼叫的地方停下來
+function checkNeedLogin(r, sentPassword) {
+  if (!r || !r.needLogin) return r;
+  const err = new Error(r.error || '密碼錯誤或已更新，請重新登入');
+  err.needLogin = true;
+  // 已經用新密碼重新登入後，才收到舊請求的回應，就不要再登出一次
+  if (currentUser && currentUser.password === sentPassword) resetToLogin('❌ ' + err.message);
+  throw err;
+}
+
 async function gasGet(params) {
   if (!GAS_URL) throw new Error('No GAS URL');
+  params = withPassword(params);
   const qs = Object.entries(params).map(([k,v]) => `${k}=${encodeURIComponent(v)}`).join('&');
   const cbName = 'cb_' + Date.now();
   // getScheduleDetail 和 getMonthlyEmailPreview 需要串接進度表，給 60 秒；其他給 20 秒
   const timeoutMs = (params.action === 'getScheduleDetail' || params.action === 'getMonthlyEmailPreview') ? 60000 : 20000;
-  return new Promise((resolve, reject) => {
+  const result = await new Promise((resolve, reject) => {
     const s = document.createElement('script');
     window[cbName] = d => { resolve(d); delete window[cbName]; s.remove(); };
     s.src = `${GAS_URL}?${qs}&callback=${cbName}`;
@@ -1051,12 +1074,14 @@ async function gasGet(params) {
     document.body.appendChild(s);
     setTimeout(() => { if (window[cbName]) { reject(new Error(`timeout after ${timeoutMs/1000}s`)); delete window[cbName]; s.remove(); } }, timeoutMs);
   });
+  return checkNeedLogin(result, params.password);
 }
 
 async function gasPost(payload) {
   if (!GAS_URL) throw new Error('No GAS URL');
+  payload = withPassword(payload);
   const r = await fetch(GAS_URL, { method: 'POST', redirect: 'follow', body: JSON.stringify(payload) });
-  return await r.json();
+  return checkNeedLogin(await r.json(), payload.password);
 }
 
 // ═══════════════════════════════════════════════════
@@ -1139,9 +1164,14 @@ async function loadHoursReport() {
     if (r && r.summary) renderHoursReport(r.summary, month);
     else showStatus('hoursStatus','error','⚠️ 無法取得時數資料（GAS 需要有 getTeacherHours action）');
   } catch(e) {
-    // Generate from local data
-    const localReport = calcHoursLocal(month);
-    renderHoursReport(localReport, month);
+    if (e.needLogin) {
+      // 密碼不對就不要用本機資料算，免得看起來像正常報表
+      showStatus('hoursStatus','error','❌ ' + e.message);
+    } else {
+      // Generate from local data
+      const localReport = calcHoursLocal(month);
+      renderHoursReport(localReport, month);
+    }
   }
   hideOverlay();
 }
@@ -1434,6 +1464,17 @@ async function runUpdateSelected() {
       else { fail++; addLog('err', `❌ ${cls}: ${r?.error || '未知錯誤'}`); }
     } catch(e) {
       fail++; addLog('err', `❌ ${cls}: ${e.message}`);
+      if (e.needLogin) {
+        // 密碼不對：後面的班不再送，列出還沒更新的班
+        const rest = selected.slice(i).join('、');
+        hideOverlay();
+        addLog('err', `⛔ 已停止：${ok} 班成功，尚未更新：${rest}`);
+        showStatus('pickerStatus','error',`⛔ 已停止：${ok} 班成功，尚未更新：${rest}`);
+        if (!currentUser) {
+          document.getElementById('loginError').textContent = `❌ ${e.message}（批次更新已停止，尚未更新：${rest}）`;
+        }
+        return;
+      }
     }
   }
 
@@ -1754,6 +1795,9 @@ async function saveRow(idx) {
     cycle:         document.getElementById(`e-cycle-${idx}`)?.value.trim() || '',
     effectiveDate: document.getElementById(`e-eff-${idx}`)?.value || '',
     endDate:       document.getElementById(`e-end-${idx}`)?.value || '',
+    // 這個畫面沒有節次、教室欄位，要把原值一起送回去，不然後端會寫成空白
+    periodCode:    settingsData[idx]?.periodCode || '',
+    roomCode:      settingsData[idx]?.roomCode || '',
   };
   if (!payload.name) { alert('⚠️ 班級名稱不能為空'); return; }
   showOverlay('儲存中...');
